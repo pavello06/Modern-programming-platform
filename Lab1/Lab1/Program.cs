@@ -1,141 +1,107 @@
-﻿using System.Reflection;
+﻿using Project;
+using System.Reflection;
 using TestLibrary;
 
 namespace Lab1
 {
-    public class Program
+    class Program
     {
-        public static async Task Main()
+        static void Main(string[] args)
         {
-            var assembly = typeof(TestedProject.TestedProject).Assembly;
+            var assembly = typeof(TestedProject.TestedCourseService).Assembly;
+            RunTests(assembly);
+        }
 
-            int passed = 0;
-            int failed = 0;
-
+        static void RunTests(Assembly assembly)
+        {
             var testClasses = assembly.GetTypes()
                 .Where(t => t.GetCustomAttribute<TestClassAttribute>() != null);
 
-            foreach (var type in testClasses)
+            int total = 0, passed = 0, failed = 0, skipped = 0;
+
+            foreach (var testClass in testClasses)
             {
-                Console.WriteLine($"\n=== {type.Name} ===");
+                Console.WriteLine($"\n--- Тестируемый класс: {testClass.Name} ---");
 
-                var instance = Activator.CreateInstance(type);
+                object? context = null;
+                var sharedAttr = testClass.GetCustomAttribute<SharedContextAttribute>();
 
-                var sharedAttr = type.GetCustomAttribute<SharedContextAttribute>(); 
-                object? sharedContext = null; 
-                if (sharedAttr != null) 
-                { 
-                    sharedContext = Activator.CreateInstance(sharedAttr.ContextType); 
+                if (sharedAttr != null)
+                {
+                    context = Activator.CreateInstance(sharedAttr.ContextType);
+                    (context as ISharedContext)?.Init();
                 }
 
-                if (sharedContext != null)
+                object? testInstance = context != null
+                    ? Activator.CreateInstance(testClass, context)
+                    : Activator.CreateInstance(testClass);
+
+                var beforeEachMethod = testClass.GetMethods().FirstOrDefault(m => m.GetCustomAttribute<BeforeEachAttribute>() != null);
+                var afterEachMethod = testClass.GetMethods().FirstOrDefault(m => m.GetCustomAttribute<AfterEachAttribute>() != null);
+
+                var methods = testClass.GetMethods()
+                    .Where(m => m.GetCustomAttribute<TestAttribute>() != null)
+                    .Select(m => new { Method = m, Attr = m.GetCustomAttribute<TestAttribute>()! })
+                    .OrderBy(m => m.Attr.Priority);
+
+                foreach (var item in methods)
                 {
-                    var ctxField = type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                        .FirstOrDefault(f => f.FieldType == sharedAttr.ContextType);
+                    var testAttr = item.Method.GetCustomAttribute<TestAttribute>()!;
 
-                    if (ctxField != null)
-                        ctxField.SetValue(instance, sharedContext);
-
-                    var ctxProp = type.GetProperties(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                        .FirstOrDefault(p => p.PropertyType == sharedAttr.ContextType);
-
-                    if (ctxProp != null)
-                        ctxProp.SetValue(instance, sharedContext);
-                }
-
-
-                var before = type.GetMethods()
-                    .FirstOrDefault(m => m.GetCustomAttribute<BeforeAllAttribute>() != null);
-
-                var after = type.GetMethods()
-                    .FirstOrDefault(m => m.GetCustomAttribute<AfterAllAttribute>() != null);
-
-                before?.Invoke(instance, null);
-
-                var tests = type.GetMethods()
-                    .Select(m => new
+                    if (!testAttr.Enabled)
                     {
-                        Method = m,
-                        Attr = m.GetCustomAttribute<TestAttribute>()
-                    })
-                    .Where(x => x.Attr != null && x.Attr.Enabled)
-                    .OrderByDescending(x => x.Attr!.Priority)
-                    .ToList();
-
-                foreach (var test in tests)
-                {
-                    var method = test.Method;
-
-                    var cases = method.GetCustomAttributes<TestCaseAttribute>().ToArray();
-
-                    if (cases.Length == 0)
-                    {
-                        await RunTest(instance, method, null);
+                        total++;
+                        Console.Write($"Метод: {item.Method.Name}() - ");
+                        Console.ForegroundColor = ConsoleColor.Yellow;
+                        Console.WriteLine($"ПРОПУЩЕН");
+                        Console.ResetColor();
+                        skipped++;
+                        continue;
                     }
-                    else
+
+                    var testCases = item.Method.GetCustomAttributes<TestCaseAttribute>().ToList();
+                    var scenarios = testCases.Any() ? testCases.Select(tc => tc.Parameters) : new List<object?[]> { null };
+
+                    foreach (var parameters in scenarios)
                     {
-                        foreach (var c in cases)
-                            await RunTest(instance, method, c.Parameters);
-                    }
-                }
+                        beforeEachMethod?.Invoke(testInstance, null);
 
-                after?.Invoke(instance, null);
+                        total++;
+                        string paramInfo = parameters != null ? $"({string.Join(", ", parameters)})" : "()";
+                        Console.Write($"Метод: {item.Method.Name}{paramInfo} [Приоритет: {item.Attr.Priority}] - ");
 
-                if (sharedContext is IDisposable disposable)
-                    disposable.Dispose();
-            }
-
-            Console.WriteLine($"\nRESULT: Passed = {passed}, Failed = {failed}");
-
-            async Task RunTest(object? instance, MethodInfo method, object?[]? parameters)
-            {
-                string name = method.Name;
-
-                if (parameters != null)
-                {
-                    var paramStrings = parameters.Select(p =>
-                    {
-                        if (p == null)
-                            return "null";
-
-                        if (p is string str)
-                            return $"\"{str}\"";
-
-                        if (p is System.Collections.IEnumerable enumerable)
+                        try
                         {
-                                var items = enumerable.Cast<object>()
-                                                      .Select(x => x?.ToString() ?? "null");
-                                return $"[{string.Join(", ", items)}]";
+                            item.Method.Invoke(testInstance, parameters);
+                            Console.ForegroundColor = ConsoleColor.Green;
+                            Console.WriteLine("ПРОЙДЕН");
+                            passed++;
                         }
-
-                        return p.ToString();
-                    });
-                    name += $"({string.Join(", ", paramStrings)})";
+                        catch (TargetInvocationException ex)
+                        {
+                            Console.ForegroundColor = ConsoleColor.Red;
+                            Console.WriteLine("ПРОВАЛЕН");
+                            Console.WriteLine($"  -> Ошибка: {ex.InnerException?.Message}");
+                            failed++;
+                        }
+                        finally 
+                        { 
+                            Console.ResetColor();
+                            afterEachMethod?.Invoke(testInstance, null);
+                        }
+                    }
                 }
 
-                try
-                {
-                    var result = method.Invoke(instance, parameters);
-
-                    if (result is Task task)
-                        await task;
-
-                    Console.WriteLine($"+ {name}");
-                    passed++;
-                }
-                catch (TargetInvocationException ex)
-                {
-                    Console.WriteLine($"- {name}");
-                    Console.WriteLine($"   {ex.InnerException?.Message}");
-                    failed++;
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"- {name}");
-                    Console.WriteLine($"   {ex.Message}");
-                    failed++;
-                }
+                (context as ISharedContext)?.Dispose();
             }
+
+            Console.WriteLine("\n========================================");
+            Console.WriteLine($"ИТОГО:");
+            Console.WriteLine($"Всего тестов: {total}");
+            Console.WriteLine($"Пройдено:     {passed}");
+            Console.WriteLine($"Провалено:    {failed}");
+            Console.WriteLine($"Пропущено:    {skipped}");
+            Console.WriteLine("========================================");
         }
-    }
+    }       
 }

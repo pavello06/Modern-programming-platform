@@ -28,10 +28,10 @@
     }
 
     [AttributeUsage(AttributeTargets.Method)]
-    public class BeforeAllAttribute : Attribute { }
+    public class BeforeEachAttribute : Attribute { }
 
     [AttributeUsage(AttributeTargets.Method)]
-    public class AfterAllAttribute : Attribute { }
+    public class AfterEachAttribute : Attribute { }
 
     [AttributeUsage(AttributeTargets.Class)]
     public class SharedContextAttribute : Attribute
