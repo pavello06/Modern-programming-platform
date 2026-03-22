@@ -1,7 +1,7 @@
-﻿using MUnit;
-using System.Collections.Concurrent;
-using System.Diagnostics;
+using MThreadPool;
+using MUnit;
 using System.Reflection;
+using System.Diagnostics;
 
 namespace Lab3
 {
@@ -21,61 +21,17 @@ namespace Lab3
         private static int passed;
         private static int failed;
         private static int skipped;
-        private static CustomThreadPool _threadPool;
 
         private static readonly object ConsoleLock = new();
         private static int colorIndex;
 
-        public static class ScalingStats
-        {
-            public static int TotalTestRuns = 0;
-            public static int PeakThreadsUsed = 0;
-            public static long TotalExecutionTimeMs = 0;
-            public static int MaxQueueSize = 0;
-            public static readonly object StatsLock = new();
-
-            public static void Reset()
-            {
-                lock (StatsLock)
-                {
-                    TotalTestRuns = 0;
-                    PeakThreadsUsed = 0;
-                    TotalExecutionTimeMs = 0;
-                    MaxQueueSize = 0;
-                }
-            }
-
-            public static void Update(int threads, long timeMs, int queueSize)
-            {
-                lock (StatsLock)
-                {
-                    TotalTestRuns++;
-                    if (threads > PeakThreadsUsed)
-                        PeakThreadsUsed = threads;
-                    if (queueSize > MaxQueueSize)
-                        MaxQueueSize = queueSize;
-                    TotalExecutionTimeMs += timeMs;
-                }
-            }
-
-            public static void PrintSummary()
-            {
-                lock (StatsLock)
-                {
-                    Console.WriteLine("\n========== СТАТИСТИКА МАСШТАБИРОВАНИЯ ==========");
-                    Console.WriteLine($"Всего запусков тестов: {TotalTestRuns}");
-                    Console.WriteLine($"Пиковое использование потоков: {PeakThreadsUsed}");
-                    Console.WriteLine($"Максимальный размер очереди: {MaxQueueSize}");
-                    Console.WriteLine($"Среднее время выполнения: {(TotalTestRuns > 0 ? TotalExecutionTimeMs / TotalTestRuns : 0)} мс");
-                    Console.WriteLine("=================================================");
-                }
-            }
-        }
-
-        public static void Run(Assembly assembly, int maxDegreeOfParallelism)
+        public static void Run(
+            Assembly assembly,
+            CustomThreadPool pool,
+            int repeatsPerClass = 50,
+            bool simulateUnevenLoad = true)
         {
             ResetCounters();
-            ScalingStats.Reset();
 
             var stopwatch = Stopwatch.StartNew();
 
@@ -83,119 +39,131 @@ namespace Lab3
                 .Where(IsTestClass)
                 .ToList();
 
-            _threadPool = new CustomThreadPool(
-                minThreads: 2,
-                maxThreads: maxDegreeOfParallelism,
-                threadIdleTimeout: TimeSpan.FromSeconds(5),
-                taskWaitTimeout: TimeSpan.FromSeconds(1)
-            );
+            var expanded = testClasses
+                .SelectMany(t => Enumerable.Repeat(t, repeatsPerClass))
+                .ToList();
 
-            const int numberOfRuns = 52;
-            var runCompletedEvent = new ManualResetEvent(false);
-            int completedRuns = 0;
-            var runsLock = new object();
-
-            for (int run = 1; run <= numberOfRuns; run++)
-            {
-                int currentRun = run;
-
-                _threadPool.EnqueueTask(() =>
-                {
-                    try
-                    {
-                        Console.WriteLine($"\n========== ЗАПУСК #{currentRun} ==========");
-                        RunClassesParallel(testClasses, maxDegreeOfParallelism, currentRun);
-
-                        lock (runsLock)
-                        {
-                            completedRuns++;
-                            if (completedRuns == numberOfRuns)
-                            {
-                                runCompletedEvent.Set();
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.WriteLine($"Ошибка в запуске #{currentRun}: {ex.Message}");
-                    }
-                });
-
-                if (run % 10 == 0)
-                {
-                    Thread.Sleep(100);
-                }
-            }
-
-            runCompletedEvent.WaitOne(TimeSpan.FromMinutes(5));
+            if (simulateUnevenLoad)
+                RunWithLoadPhases(expanded, pool);
+            else
+                RunAllAtOnce(expanded, pool);
 
             stopwatch.Stop();
 
-            ScalingStats.Update(
-                _threadPool.PeakThreadsUsed,
-                stopwatch.ElapsedMilliseconds,
-                _threadPool.PeakQueueSize
-            );
-
-            ScalingStats.PrintSummary();
             PrintSummary(stopwatch.ElapsedMilliseconds);
+        }
 
-            _threadPool.Dispose();
+        private static void RunAllAtOnce(List<Type> expanded, CustomThreadPool pool)
+        {
+            using var pending = new CountdownEvent(expanded.Count);
+
+            foreach (var testClass in expanded)
+            {
+                var tc = testClass;
+                pool.QueueUserWorkItem(() =>
+                {
+                    try
+                    {
+                        RunTestClass(tc, GetNextColor());
+                    }
+                    finally
+                    {
+                        pending.Signal();
+                    }
+                });
+            }
+
+            pending.Wait();
+            pool.WaitForIdle();
+        }
+
+        private static void RunWithLoadPhases(List<Type> expanded, CustomThreadPool pool)
+        {
+            int n = expanded.Count;
+            using var pending = new CountdownEvent(n);
+            int idx = 0;
+
+            void Submit(Type t)
+            {
+                var tc = t;
+                pool.QueueUserWorkItem(() =>
+                {
+                    try
+                    {
+                        RunTestClass(tc, GetNextColor());
+                    }
+                    finally
+                    {
+                        pending.Signal();
+                    }
+                });
+            }
+
+            lock (ConsoleLock)
+            {
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine("\n[нагрузка] Фаза 0: пауза (без подачи задач)…");
+                Console.ResetColor();
+            }
+
+            Thread.Sleep(500);
+
+            int burst = Math.Min(18, n - idx);
+            lock (ConsoleLock)
+            {
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine($"[нагрузка] Фаза 1: пик — {burst} классов в очередь сразу");
+                Console.ResetColor();
+            }
+
+            for (int k = 0; k < burst; k++)
+                Submit(expanded[idx++]);
+
+            Thread.Sleep(80);
+
+            lock (ConsoleLock)
+            {
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine("[нагрузка] Фаза 2: короткая пауза…");
+                Console.ResetColor();
+            }
+
+            Thread.Sleep(350);
+
+            int singles = Math.Min(12, n - idx);
+            lock (ConsoleLock)
+            {
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine($"[нагрузка] Фаза 3: единичные подачи — {singles} раз с интервалом");
+                Console.ResetColor();
+            }
+
+            for (int k = 0; k < singles; k++)
+            {
+                Submit(expanded[idx++]);
+                Thread.Sleep(140);
+            }
+
+            if (idx < n)
+            {
+                int rest = n - idx;
+                lock (ConsoleLock)
+                {
+                    Console.ForegroundColor = ConsoleColor.DarkGray;
+                    Console.WriteLine($"[нагрузка] Фаза 4: оставшиеся {rest} задач(и) подряд");
+                    Console.ResetColor();
+                }
+
+                while (idx < n)
+                    Submit(expanded[idx++]);
+            }
+
+            pending.Wait();
+            pool.WaitForIdle();
         }
 
         private static bool IsTestClass(Type type) =>
             type.GetCustomAttribute<TestClassAttribute>() != null;
-
-        private static void RunClassesParallel(List<Type> testClasses, int maxParallelism, int runNumber)
-        {
-            using var semaphore = new SemaphoreSlim(maxParallelism);
-            var completionEvent = new ManualResetEvent(false);
-            int completedCount = 0;
-            int totalClasses = testClasses.Count;
-            var exceptions = new ConcurrentQueue<Exception>();
-
-            foreach (var testClass in testClasses)
-            {
-                _threadPool.EnqueueTask(() =>
-                {
-                    semaphore.Wait();
-
-                    try
-                    {
-                        RunTestClass(testClass, GetNextColor(), runNumber);
-                    }
-                    catch (Exception ex)
-                    {
-                        exceptions.Enqueue(ex);
-                    }
-                    finally
-                    {
-                        semaphore.Release();
-
-                        lock (testClasses)
-                        {
-                            completedCount++;
-                            if (completedCount == totalClasses)
-                            {
-                                completionEvent.Set();
-                            }
-                        }
-                    }
-                });
-            }
-
-            completionEvent.WaitOne(TimeSpan.FromMinutes(2));
-
-            lock (ConsoleLock)
-            {
-                Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine($"\n[Запуск #{runNumber}] Состояние пула: " +
-                                $"потоков={_threadPool.CurrentThreads}, " +
-                                $"активных={_threadPool.ActiveThreads}, " +
-                                $"очередь={_threadPool.PendingTasks}");
-                Console.ResetColor();
-            }
-        }
 
         private static ConsoleColor GetNextColor()
         {
@@ -203,14 +171,9 @@ namespace Lab3
             return ConsoleColors[index % ConsoleColors.Length];
         }
 
-        private static void RunTestClass(Type testClass, ConsoleColor color, int runNumber)
+        private static void RunTestClass(Type testClass, ConsoleColor color)
         {
-            lock (ConsoleLock)
-            {
-                Console.ForegroundColor = color;
-                Console.WriteLine($"\n--- {testClass.Name} [Запуск #{runNumber}, Поток: {Thread.CurrentThread.ManagedThreadId}] ---");
-                Console.ResetColor();
-            }
+            WriteClassHeader(testClass, color);
 
             var instance = Activator.CreateInstance(testClass);
 
@@ -221,14 +184,14 @@ namespace Lab3
 
             var testMethods = GetTestMethods(testClass);
 
-            InvokeMethod(beforeAll, instance);
+            Invoke(beforeAll, instance);
 
             foreach (var method in testMethods)
             {
-                RunTestMethod(method, instance, beforeEach, afterEach, color, runNumber);
+                RunTestMethod(method, instance, beforeEach, afterEach, color);
             }
 
-            InvokeMethod(afterAll, instance);
+            Invoke(afterAll, instance);
         }
 
         private static List<MethodInfo> GetTestMethods(Type type) =>
@@ -246,8 +209,7 @@ namespace Lab3
             object? instance,
             MethodInfo? beforeEach,
             MethodInfo? afterEach,
-            ConsoleColor color,
-            int runNumber)
+            ConsoleColor color)
         {
             var attr = method.GetCustomAttribute<TestAttribute>()!;
 
@@ -255,7 +217,7 @@ namespace Lab3
             {
                 Increment(ref total);
                 Increment(ref skipped);
-                WriteResult(method, null, attr.Priority, color, runNumber, "ПРОПУЩЕН", ConsoleColor.Yellow);
+                WriteResult(method, null, attr.Priority, color, "ПРОПУЩЕН", ConsoleColor.Yellow);
                 return;
             }
 
@@ -263,20 +225,21 @@ namespace Lab3
 
             foreach (var parameters in scenarios)
             {
-                InvokeMethod(beforeEach, instance);
+                Invoke(beforeEach, instance);
 
-                ExecuteScenario(method, instance, parameters, attr, color, runNumber);
+                ExecuteScenario(method, instance, parameters, attr, color);
 
-                InvokeMethod(afterEach, instance);
+                Invoke(afterEach, instance);
             }
         }
 
         private static List<object?[]> GetScenarios(MethodInfo method)
         {
             var cases = method.GetCustomAttributes<TestCaseAttribute>().ToList();
+
             return cases.Any()
-                ? cases.Select(x => x.Parameters).ToList()
-                : new List<object?[]> { null! };
+                ? [.. cases.Select(x => x.Parameters)]
+                : [null!];
         }
 
         private static void ExecuteScenario(
@@ -284,83 +247,52 @@ namespace Lab3
             object? instance,
             object?[] parameters,
             TestAttribute attr,
-            ConsoleColor color,
-            int runNumber)
+            ConsoleColor color)
         {
             string paramInfo = parameters != null
                 ? $"({string.Join(", ", parameters)})"
                 : "()";
 
-            var completedEvent = new ManualResetEvent(false);
-            Exception? methodException = null;
-            bool timeoutOccurred = false;
+            using var cts = new CancellationTokenSource(attr.Duration);
 
-            _threadPool.EnqueueTask(() =>
+            Exception? workerException = null;
+            var worker = new Thread(() =>
             {
                 try
                 {
                     var result = method.Invoke(instance, parameters);
 
                     if (result is Task asyncTask)
-                    {
-                        var taskCompletedEvent = new ManualResetEvent(false);
-
-                        asyncTask.ContinueWith(_ =>
-                        {
-                            taskCompletedEvent.Set();
-                        });
-
-                        if (!taskCompletedEvent.WaitOne(attr.Duration))
-                        {
-                            timeoutOccurred = true;
-                        }
-                    }
+                        asyncTask.Wait(cts.Token);
                 }
                 catch (Exception ex)
                 {
-                    methodException = ex;
-                }
-                finally
-                {
-                    completedEvent.Set();
+                    workerException = ex;
                 }
             });
 
-            if (!completedEvent.WaitOne(attr.Duration + 1000))
-            {
-                timeoutOccurred = true;
-            }
+            worker.Start();
 
-            if (timeoutOccurred)
+            if (!worker.Join(attr.Duration))
             {
-                HandleTimeout(method, paramInfo, attr, color, runNumber);
+                cts.Cancel();
+                Increment(ref total);
+                Increment(ref failed);
+                WriteResult(method, paramInfo, attr.Priority, color,
+                    $"ПРОВАЛЕН (TIMEOUT {attr.Duration} мс)", ConsoleColor.Red);
                 return;
             }
 
-            if (methodException != null)
+            if (workerException != null)
             {
-                HandleException(method, paramInfo, attr, color, runNumber, methodException);
+                HandleException(method, paramInfo, attr, color, workerException);
                 return;
             }
 
             Increment(ref total);
             Increment(ref passed);
 
-            WriteResult(method, paramInfo, attr.Priority, color, runNumber, "ПРОЙДЕН", ConsoleColor.Green);
-        }
-
-        private static void HandleTimeout(
-            MethodInfo method,
-            string paramInfo,
-            TestAttribute attr,
-            ConsoleColor color,
-            int runNumber)
-        {
-            Increment(ref total);
-            Increment(ref failed);
-
-            WriteResult(method, paramInfo, attr.Priority, color, runNumber,
-                $"ПРОВАЛЕН (TIMEOUT {attr.Duration} мс)", ConsoleColor.Red);
+            WriteResult(method, paramInfo, attr.Priority, color, "ПРОЙДЕН", ConsoleColor.Green);
         }
 
         private static void HandleException(
@@ -368,7 +300,6 @@ namespace Lab3
             string paramInfo,
             TestAttribute attr,
             ConsoleColor color,
-            int runNumber,
             Exception? ex)
         {
             if (ex is TargetInvocationException tie)
@@ -377,38 +308,22 @@ namespace Lab3
             Increment(ref total);
             Increment(ref failed);
 
-            WriteResult(method, paramInfo, attr.Priority, color, runNumber,
+            WriteResult(method, paramInfo, attr.Priority, color,
                 $"ПРОВАЛЕН -> {ex?.Message}", ConsoleColor.Red);
         }
 
-        private static void InvokeMethod(MethodInfo? method, object? instance)
+        private static void Invoke(MethodInfo? method, object? instance)
         {
-            if (method == null) return;
+            method?.Invoke(instance, null);
+        }
 
-            var completedEvent = new ManualResetEvent(false);
-            Exception? invokeException = null;
-
-            _threadPool.EnqueueTask(() =>
+        private static void WriteClassHeader(Type type, ConsoleColor color)
+        {
+            lock (ConsoleLock)
             {
-                try
-                {
-                    method.Invoke(instance, null);
-                }
-                catch (Exception ex)
-                {
-                    invokeException = ex;
-                }
-                finally
-                {
-                    completedEvent.Set();
-                }
-            });
-
-            completedEvent.WaitOne();
-
-            if (invokeException != null)
-            {
-                throw invokeException;
+                Console.ForegroundColor = color;
+                Console.WriteLine($"\n--- {type.Name} [Thread: {Thread.CurrentThread.ManagedThreadId}] ---");
+                Console.ResetColor();
             }
         }
 
@@ -417,17 +332,16 @@ namespace Lab3
             string? parameters,
             int priority,
             ConsoleColor classColor,
-            int runNumber,
             string result,
             ConsoleColor resultColor)
         {
             lock (ConsoleLock)
             {
                 Console.ForegroundColor = classColor;
-                Console.Write($"Запуск #{runNumber}: {method.Name}{parameters ?? ""} [Priority: {priority}] - ");
+                //Console.Write($"Метод: {method.Name}{parameters ?? ""} [Priority: {priority}] - ");
 
                 Console.ForegroundColor = resultColor;
-                Console.WriteLine(result);
+                //Console.WriteLine(result);
 
                 Console.ResetColor();
             }
@@ -438,11 +352,11 @@ namespace Lab3
             lock (ConsoleLock)
             {
                 Console.WriteLine("\n========================================");
-                Console.WriteLine($"Всего тестов:     {total}");
-                Console.WriteLine($"Пройдено:         {passed}");
-                Console.WriteLine($"Провалено:        {failed}");
-                Console.WriteLine($"Пропущено:        {skipped}");
-                Console.WriteLine($"Общее время:      {elapsedMs} мс");
+                Console.WriteLine($"Всего:     {total}");
+                Console.WriteLine($"Пройдено:  {passed}");
+                Console.WriteLine($"Провалено: {failed}");
+                Console.WriteLine($"Пропущено: {skipped}");
+                Console.WriteLine($"Время:     {elapsedMs} мс");
                 Console.WriteLine("========================================");
             }
         }

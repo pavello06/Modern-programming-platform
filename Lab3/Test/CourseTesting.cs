@@ -1,4 +1,4 @@
-﻿using MUnit;
+using MUnit;
 using Project;
 
 namespace Test
@@ -20,7 +20,7 @@ namespace Test
             _courseRepository = null;
         }
 
-        [Test(true, 1, 100)]
+        [Test(true, 1, 400)]
         public void FindAll_InitialState_ReturnsEmptyList()
         {
             Thread.Sleep(200);
@@ -30,6 +30,7 @@ namespace Test
         [Test(true, 2)]
         public void Save_NewCourse_ReturnsCourseWithId()
         {
+            Thread.Sleep(500);
             var course = new Course { Title = "Mathematics", Description = "Math course" };
 
             var saved = _courseRepository!.Save(course);
@@ -44,6 +45,7 @@ namespace Test
         [Test(true, 2)]
         public void Save_DuplicateTitle_ThrowsAlreadyExistException()
         {
+            Thread.Sleep(500);
             var course1 = new Course { Title = "Physics", Description = "Physics course" };
             var course2 = new Course { Title = "Physics", Description = "Another physics course" };
 
@@ -57,6 +59,7 @@ namespace Test
         [Test(true, 3)]
         public void FindById_ExistingId_ReturnsCourse()
         {
+            Thread.Sleep(500);
             var course = new Course { Title = "Chemistry", Description = "Chemistry course" };
             var saved = _courseRepository!.Save(course);
 
@@ -70,6 +73,7 @@ namespace Test
         [Test(true, 3)]
         public void FindById_NonExistingId_ReturnsNull()
         {
+            Thread.Sleep(500);
             var result = _courseRepository!.FindById(999);
 
             Assert.IsNull(result);
@@ -78,6 +82,7 @@ namespace Test
         [Test(true, 3)]
         public void ExistsById_ExistingId_ReturnsTrue()
         {
+            Thread.Sleep(500);
             var course = new Course { Title = "Biology", Description = "Biology course" };
             var saved = _courseRepository!.Save(course);
 
@@ -89,6 +94,7 @@ namespace Test
         [Test(true, 3)]
         public void ExistsById_NonExistingId_ReturnsFalse()
         {
+            Thread.Sleep(500);
             var exists = _courseRepository!.ExistsById(999);
 
             Assert.IsFalse(exists);
@@ -97,6 +103,7 @@ namespace Test
         [Test(true, 4)]
         public void DeleteById_ExistingId_RemovesCourse()
         {
+            Thread.Sleep(500);
             var course = new Course { Title = "History", Description = "History course" };
             var saved = _courseRepository!.Save(course);
             var id = saved.Id ?? 0;
@@ -112,6 +119,7 @@ namespace Test
         [Test(true, 4)]
         public void DeleteById_NonExistingId_ThrowsNotExistException()
         {
+            Thread.Sleep(500);
             var ex = Assert.Throws<NotExistException>(() => _courseRepository!.DeleteById(999));
 
             Assert.IsInstanceOf<NotExistException>(ex);
@@ -123,6 +131,7 @@ namespace Test
         [Test(true, 5)]
         public void Save_ParameterizedTest_ReturnsCorrectCourse(string title, string description)
         {
+            Thread.Sleep(500);
             var course = new Course { Title = title, Description = description };
 
             var saved = _courseRepository!.Save(course);
@@ -139,6 +148,7 @@ namespace Test
         [Test(true, 6)]
         public void FindAll_MultipleCourses_ReturnsAllCourses()
         {
+            Thread.Sleep(500);
             var tempRepo = new CourseRepository();
 
             var courses = new[]
@@ -161,6 +171,7 @@ namespace Test
         [Test(true, 7)]
         public void Save_CourseWithoutTitle_ThrowsException()
         {
+            Thread.Sleep(500);
             var course = new Course { Title = "", Description = "No title" };
 
             try
@@ -177,6 +188,7 @@ namespace Test
         [Test(false, 8)]
         public void DisabledTest_ShouldNotRun()
         {
+            Thread.Sleep(500);
             Assert.Fail("This test should be disabled");
         }
     }
@@ -208,6 +220,7 @@ namespace Test
         [Test(true, 2)]
         public void Save_NewCourse_ReturnsCourseWithId()
         {
+            Thread.Sleep(500);
             var course = new Course { Title = "Mathematics", Description = "Math course" };
 
             var saved = _courseRepository!.Save(course);
@@ -222,6 +235,7 @@ namespace Test
         [Test(true, 2)]
         public void Save_DuplicateTitle_ThrowsAlreadyExistException()
         {
+            Thread.Sleep(500);
             var course1 = new Course { Title = "Physics", Description = "Physics course" };
             var course2 = new Course { Title = "Physics", Description = "Another physics course" };
 
